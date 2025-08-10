@@ -1,0 +1,761 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>Hand Draw — Full (Camera switch, Music, Whiteboard)</title>
+
+  <!-- MediaPipe CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+  <style>
+    :root{
+      --panel-bg: rgba(0,0,0,0.55);
+      --accent: #00d1ff;
+      --ui-radius: 10px;
+      --glass: rgba(255,255,255,0.06);
+    }
+    html,body{height:100%;margin:0;font-family:Inter,system-ui,Segoe UI,Roboto,Arial;color:#fff;background:#0b1020}
+    .app{display:flex;flex-direction:column;height:100vh;padding:12px;box-sizing:border-box;gap:8px}
+    .stage{position:relative;flex:1;display:flex;align-items:center;justify-content:center;border-radius:12px;overflow:hidden;background:#000}
+    /* main video (mirrored by default) */
+    video#video{position:absolute;left:0;top:0; width:100%; height:100%; object-fit:cover; transform:scaleX(-1); z-index:0}
+    /* canvases stacked above video */
+    canvas{position:absolute;left:0;top:0;pointer-events:none}
+    #bgImageCanvas{z-index:0}
+    #drawCanvas{z-index:2}
+    #overlayCanvas{z-index:3}
+
+    /* Controls panel */
+    .controls{position:absolute;right:14px;top:14px;background:var(--panel-bg);padding:10px;border-radius:var(--ui-radius);z-index:12;display:flex;flex-direction:column;gap:8px;min-width:240px}
+    .controls h4{margin:0 0 6px 0;font-size:13px}
+    .row{display:flex;gap:8px;align-items:center}
+    .palette{display:flex;gap:6px;flex-wrap:wrap}
+    .color-btn{width:28px;height:28px;border-radius:6px;border:2px solid rgba(255,255,255,0.08);cursor:pointer}
+    .btn-row{display:flex;gap:6px;flex-wrap:wrap}
+    .btn{background:rgba(255,255,255,0.06);border:none;padding:6px 8px;border-radius:8px;color:#fff;cursor:pointer;font-size:13px}
+    .small{padding:4px 6px;font-size:12px}
+    .status{position:absolute;left:14px;top:14px;background:var(--panel-bg);padding:8px;border-radius:10px;z-index:12;font-size:13px}
+    .instructions{position:absolute;left:14px;bottom:14px;background:rgba(0,0,0,0.45);padding:10px;border-radius:10px;z-index:12;max-width:46%;font-size:13px;line-height:1.25}
+
+    /* mirror preview top-right (small) */
+    .mirror{
+      position:absolute;right:18px;top:calc(14px + 220px);
+      z-index:15;width:160px;height:110px;border-radius:10px;overflow:hidden;background:var(--glass);display:flex;align-items:center;justify-content:center;backdrop-filter:blur(4px)
+    }
+    .mirror video{width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+
+    /* music panel (half-screen) */
+    .musicPanel{
+      position:absolute;right:0;top:0; width:50%; height:100%; z-index:8; display:flex;flex-direction:column; gap:10px; padding:12px; box-sizing:border-box;
+      background: linear-gradient(135deg, rgba(0,0,0,0.45), rgba(10,10,20,0.65)); backdrop-filter: blur(6px);
+    }
+    .musicPanel .title{font-weight:700;margin-bottom:6px}
+    .musicControls{display:flex;gap:8px;align-items:center}
+
+    footer{font-size:12px;color:#aaa;text-align:center}
+
+    @media (max-width:880px){
+      .controls{right:10px;top:10px;min-width:180px}
+      .mirror{right:10px;top:auto;bottom:110px}
+      .musicPanel{width:100%;height:160px;bottom:0;top:auto;flex-direction:row;align-items:center}
+      .instructions{display:none}
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div class="stage" id="stage">
+
+      <!-- live video feed (mirrored) -->
+      <video id="video" playsinline autoplay muted></video>
+
+      <!-- right half music panel (overlay on camera) -->
+      <div class="musicPanel" id="musicPanel" style="display:none;">
+        <div style="display:flex;flex-direction:column;flex:1;">
+          <div class="title">Music Player</div>
+          <div style="font-size:13px;color:#ddd;margin-bottom:6px">Play background music while drawing</div>
+          <div class="musicControls">
+            <button class="btn small" id="musicPlay">Play</button>
+            <button class="btn small" id="musicPause">Pause</button>
+            <label style="display:flex;align-items:center;gap:6px"><input type="file" id="musicFile" accept="audio/*"/></label>
+            <div style="flex:1"></div>
+          </div>
+          <div style="margin-top:8px">
+            <label style="font-size:12px">Volume</label>
+            <input id="musicVol" type="range" min="0" max="1" step="0.01" value="0.6" style="width:100%"/>
+          </div>
+        </div>
+        <div style="display:flex;flex-direction:column;align-items:flex-end;gap:8px">
+          <label style="font-size:12px">Show Music Panel<input id="musicToggle" type="checkbox" checked style="margin-left:8px"/></label>
+          <div style="font-size:12px;color:#ccc">You can hide/show music panel</div>
+        </div>
+      </div>
+
+      <!-- background image canvas (we draw uploaded image here) -->
+      <canvas id="bgImageCanvas"></canvas>
+
+      <!-- main persistent drawing canvas -->
+      <canvas id="drawCanvas"></canvas>
+
+      <!-- overlay canvas for cursor, landmarks and hover highlights -->
+      <canvas id="overlayCanvas"></canvas>
+
+      <!-- small mirrored preview (separate video element) -->
+      <div class="mirror" id="mirror" title="Preview (mirror) - click to toggle">
+        <video id="mirrorVideo" playsinline autoplay muted></video>
+      </div>
+
+      <!-- Controls -->
+      <div class="controls" id="controls">
+        <h4>Tools & Options</h4>
+
+        <div class="row">
+          <select id="cameraSelect" style="flex:1;padding:6px;border-radius:6px;border:none;background:rgba(0,0,0,0.25);color:#fff">
+            <option>Loading cameras…</option>
+          </select>
+          <button class="btn small" id="switchCamBtn" title="Toggle camera">↺</button>
+        </div>
+
+        <div class="row">
+          <label style="font-size:12px">Student</label>
+          <select id="studentSelect" style="flex:1;padding:6px;border-radius:6px;border:none;background:rgba(0,0,0,0.25);color:#fff">
+            <option>Student A</option>
+            <option>Student B</option>
+            <option>Student C</option>
+          </select>
+        </div>
+
+        <div class="row">
+          <input type="file" id="imageLoader" accept="image/*" style="flex:1" />
+          <button class="btn small" id="clearBgBtn" title="Remove background image">✖</button>
+        </div>
+
+        <div class="row">
+          <div class="palette" id="palette"></div>
+        </div>
+
+        <div class="row">
+          <label style="font-size:12px">Brush</label>
+          <input id="brushSize" type="range" min="2" max="80" value="10" style="flex:1" />
+        </div>
+
+        <div class="btn-row">
+          <button class="btn small" id="undoBtn">Undo</button>
+          <button class="btn small" id="whiteboardBtn" title="Toggle whiteboard">Whiteboard</button>
+          <button class="btn small" id="clearBtn">Clear</button>
+          <button class="btn small" id="saveBtn">Save</button>
+        </div>
+
+        <div style="display:flex;gap:6px;margin-top:6px;align-items:center;justify-content:space-between">
+          <div style="font-size:12px;color:#ddd">Mode: <span id="modeIndicator">—</span></div>
+          <div style="font-size:12px;color:#ddd">Mirror: <input id="mirrorToggle" type="checkbox" checked /></div>
+        </div>
+      </div>
+
+      <div class="status" id="status">Initializing…</div>
+
+      <div class="instructions" id="instructions">
+        <strong>How to use</strong>
+        <ul style="margin:6px 0 0 18px;padding:0">
+          <li>Index finger up → draw (index tip = landmark 8)</li>
+          <li>Index + Middle up → hover/select UI (hold over a button for 700ms)</li>
+          <li>Pinch (thumb + index) hold → toggle eraser & drag to change brush size</li>
+          <li>Clench fist >1s → clear canvas</li>
+          <li>Upload an image to draw over it; choose a student to embed name on save.</li>
+          <li>Use <strong>Whiteboard</strong> to switch to plain white background.</li>
+        </ul>
+      </div>
+
+    </div>
+
+    <footer>Built with MediaPipe Hands • Best in Chrome. If camera doesn't start, check permissions.</footer>
+  </div>
+
+<script>
+/* ============================
+   Elements & basic state
+   ============================ */
+const video = document.getElementById('video');
+const mirrorVideo = document.getElementById('mirrorVideo');
+const bgCanvas = document.getElementById('bgImageCanvas');
+const drawCanvas = document.getElementById('drawCanvas');
+const overlayCanvas = document.getElementById('overlayCanvas');
+const bgCtx = bgCanvas.getContext('2d');
+const drawCtx = drawCanvas.getContext('2d');
+const overlayCtx = overlayCanvas.getContext('2d');
+
+const statusEl = document.getElementById('status');
+const paletteEl = document.getElementById('palette');
+const brushSizeInput = document.getElementById('brushSize');
+const undoBtn = document.getElementById('undoBtn');
+const whiteboardBtn = document.getElementById('whiteboardBtn');
+const clearBtn = document.getElementById('clearBtn');
+const saveBtn = document.getElementById('saveBtn');
+const imageLoader = document.getElementById('imageLoader');
+const clearBgBtn = document.getElementById('clearBgBtn');
+const studentSelect = document.getElementById('studentSelect');
+const cameraSelect = document.getElementById('cameraSelect');
+const switchCamBtn = document.getElementById('switchCamBtn');
+const modeIndicator = document.getElementById('modeIndicator');
+const mirrorToggle = document.getElementById('mirrorToggle');
+const mirrorDiv = document.getElementById('mirror');
+const musicPanel = document.getElementById('musicPanel');
+const musicToggle = document.getElementById('musicToggle');
+const musicFile = document.getElementById('musicFile');
+const musicPlay = document.getElementById('musicPlay');
+const musicPause = document.getElementById('musicPause');
+const musicVol = document.getElementById('musicVol');
+
+let brushColor = '#00D1FF';
+let brushSize = Number(brushSizeInput.value);
+let eraserMode = false;
+let drawing = false;
+let lastPos = null;
+let strokes = []; // stack of strokes for undo
+let bgImage = null; // Image object when uploaded
+let isWhiteboard = false;
+
+// Gesture state
+let hoverTarget = null, hoverStart = 0;
+let pinchActive = false, pinchStartTime = 0, pinchProcessed = false, pinchStartY = 0;
+let fistStart = 0;
+
+// Camera state
+let currentStream = null;
+let currentDeviceId = null;
+let cameraList = [];
+let cameraIndex = 0; // index in cameraList
+let useMirrorPreview = true;
+
+/* Music audio element */
+const audio = new Audio();
+audio.loop = true;
+audio.volume = Number(musicVol.value || 0.6);
+
+/* ============================
+   Helpers: resize canvases
+   ============================ */
+function resizeCanvasesToVideo() {
+  const w = video.videoWidth || window.innerWidth;
+  const h = video.videoHeight || window.innerHeight;
+  [bgCanvas, drawCanvas, overlayCanvas].forEach(c => {
+    const ratio = window.devicePixelRatio || 1;
+    c.width = Math.round(w * ratio);
+    c.height = Math.round(h * ratio);
+    c.style.width = w + 'px';
+    c.style.height = h + 'px';
+    const ctx = c.getContext('2d');
+    ctx.setTransform(ratio,0,0,ratio,0,0);
+  });
+  // Mirror preview sizing
+  mirrorDiv.style.width = '160px';
+  mirrorDiv.style.height = Math.round(160 * (h/w)) + 'px';
+  drawBackgroundImage(); // redraw background (image/whiteboard)
+  redrawAll();
+}
+
+/* ============================
+   Drawing stroke helpers
+   ============================ */
+function beginStroke(x,y){
+  drawing = true;
+  lastPos = {x,y};
+  strokes.push({points:[{x,y}], color: brushColor, size: brushSize, composite: eraserMode ? 'destination-out' : 'source-over'});
+}
+function pushPoint(x,y){
+  const s = strokes[strokes.length-1];
+  if(!s) return;
+  s.points.push({x,y});
+  drawStrokeSegment(s, s.points.length-2, s.points.length-1);
+}
+function endStroke(){ drawing = false; lastPos = null; }
+function drawStrokeSegment(stroke, i0, i1){
+  const p0 = stroke.points[i0], p1 = stroke.points[i1];
+  if(!p0 || !p1) return;
+  drawCtx.save();
+  drawCtx.globalCompositeOperation = stroke.composite;
+  drawCtx.lineJoin = 'round';
+  drawCtx.lineCap = 'round';
+  drawCtx.strokeStyle = stroke.color;
+  drawCtx.lineWidth = stroke.size;
+  drawCtx.beginPath();
+  drawCtx.moveTo(p0.x, p0.y);
+  const cx = (p0.x + p1.x) / 2, cy = (p0.y + p1.y) / 2;
+  drawCtx.quadraticCurveTo(p0.x, p0.y, cx, cy);
+  drawCtx.stroke();
+  drawCtx.restore();
+}
+function redrawAll(){
+  drawCtx.clearRect(0,0,drawCanvas.width,drawCanvas.height);
+  for(const s of strokes){
+    if(s.points.length < 2) continue;
+    drawCtx.save();
+    drawCtx.globalCompositeOperation = s.composite;
+    drawCtx.lineJoin = 'round';
+    drawCtx.lineCap = 'round';
+    drawCtx.strokeStyle = s.color;
+    drawCtx.lineWidth = s.size;
+    drawCtx.beginPath();
+    drawCtx.moveTo(s.points[0].x, s.points[0].y);
+    for(let i=1;i<s.points.length;i++){
+      const prev = s.points[i-1], p = s.points[i];
+      const cx = (prev.x + p.x)/2, cy = (prev.y + p.y)/2;
+      drawCtx.quadraticCurveTo(prev.x, prev.y, cx, cy);
+    }
+    drawCtx.stroke();
+    drawCtx.restore();
+  }
+}
+
+/* ============================
+   UI: color palette
+   ============================ */
+const defaultColors = ['#FFFFFF','#000000','#FF3B30','#FF9500','#FFCC00','#34C759','#0A84FF','#9B59FF','#00D1FF'];
+function buildPalette(){
+  paletteEl.innerHTML = '';
+  for(const c of defaultColors){
+    const btn = document.createElement('div');
+    btn.className = 'color-btn';
+    btn.style.background = c;
+    btn.title = c;
+    btn.addEventListener('click', ()=>{ brushColor = c; eraserMode = false; updateModeUI(); });
+    paletteEl.appendChild(btn);
+  }
+}
+buildPalette();
+
+/* ============================
+   Control events
+   ============================ */
+brushSizeInput.addEventListener('input', e => { brushSize = Number(e.target.value); });
+undoBtn.addEventListener('click', ()=>{ strokes.pop(); redrawAll(); });
+whiteboardBtn.addEventListener('click', ()=> {
+  isWhiteboard = !isWhiteboard;
+  if(isWhiteboard){
+    bgImage = null;
+    drawBackgroundImage();
+    whiteboardBtn.textContent = 'Exit Whiteboard';
+  } else {
+    drawBackgroundImage();
+    whiteboardBtn.textContent = 'Whiteboard';
+  }
+});
+clearBtn.addEventListener('click', ()=>{ strokes = []; redrawAll(); });
+saveBtn.addEventListener('click', saveCompositeImage);
+
+imageLoader.addEventListener('change', handleImageUpload);
+clearBgBtn.addEventListener('click', ()=>{ bgImage = null; isWhiteboard = false; bgCtx.clearRect(0,0,bgCanvas.width,bgCanvas.height); });
+
+mirrorToggle.addEventListener('change', e => {
+  const checked = e.target.checked;
+  // Mirror the video by CSS transform if checked; video is mirrored by default
+  document.getElementById('video').style.transform = checked ? 'scaleX(-1)' : 'scaleX(1)';
+  // mirror preview visibility
+  mirrorDiv.style.display = checked ? 'flex' : 'none';
+});
+
+/* ============================
+   Camera utilities
+   ============================ */
+async function listCameras(){
+  try{
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    cameraList = devices.filter(d => d.kind === 'videoinput');
+    cameraSelect.innerHTML = '';
+    cameraList.forEach((c, i) => {
+      const opt = document.createElement('option');
+      opt.value = c.deviceId;
+      opt.textContent = c.label || `Camera ${i+1}`;
+      cameraSelect.appendChild(opt);
+    });
+    if(cameraList.length) {
+      currentDeviceId = cameraList[0].deviceId;
+      cameraSelect.value = currentDeviceId;
+    }
+  }catch(err){
+    console.error('listCameras error', err);
+  }
+}
+
+cameraSelect.addEventListener('change', async (e) => {
+  currentDeviceId = e.target.value;
+  await startCamera({ deviceId: currentDeviceId });
+});
+
+switchCamBtn.addEventListener('click', async ()=>{
+  if(!cameraList || cameraList.length < 2){
+    // try to toggle facingMode instead
+    await startCamera({ facingMode: (video.facingMode === 'environment' ? 'user' : 'environment') });
+    return;
+  }
+  cameraIndex = (cameraList.findIndex(c=>c.deviceId === currentDeviceId) + 1) % cameraList.length;
+  currentDeviceId = cameraList[cameraIndex].deviceId;
+  cameraSelect.value = currentDeviceId;
+  await startCamera({ deviceId: currentDeviceId });
+});
+
+/* Start camera with constraints. Use deviceId if provided else facingMode. */
+let cameraHelper = null; // MediaPipe Camera helper
+async function startCamera({ deviceId=null, facingMode='user' } = {}) {
+  try{
+    // stop previous stream & camera helper
+    if(cameraHelper && cameraHelper.stop) cameraHelper.stop();
+    if(currentStream){
+      currentStream.getTracks().forEach(t=>t.stop());
+      currentStream = null;
+    }
+    const constraints = deviceId ? { video: { deviceId: { exact: deviceId } } } : { video: { facingMode: facingMode } };
+    const stream = await navigator.mediaDevices.getUserMedia(constraints);
+    currentStream = stream;
+    video.srcObject = stream;
+    mirrorVideo.srcObject = stream;
+    // set currentDeviceId from stream (if not already)
+    const track = stream.getVideoTracks()[0];
+    const settings = track.getSettings();
+    if(settings && settings.deviceId) currentDeviceId = settings.deviceId;
+
+    await new Promise(res => video.onloadedmetadata = res);
+    resizeCanvasesToVideo();
+
+    // MediaPipe Camera helper will call hands.send on each frame
+    if(cameraHelper && cameraHelper.stop) cameraHelper.stop();
+    cameraHelper = new Camera(video, {
+      onFrame: async () => { await hands.send({image: video}); },
+      width: video.videoWidth,
+      height: video.videoHeight
+    });
+    cameraHelper.start();
+
+    statusEl.textContent = 'Camera running — show your hand to draw.';
+  }catch(err){
+    console.error('startCamera err', err);
+    statusEl.textContent = 'Camera permission denied or no camera. Open with HTTPS and allow camera.';
+  }
+}
+
+/* ============================
+   Image upload handling
+   ============================ */
+function handleImageUpload(evt){
+  const file = evt.target.files[0];
+  if(!file) return;
+  const img = new Image();
+  const url = URL.createObjectURL(file);
+  img.onload = () => {
+    bgImage = img;
+    isWhiteboard = false;
+    drawBackgroundImage();
+    URL.revokeObjectURL(url);
+  };
+  img.src = url;
+}
+function drawBackgroundImage(){
+  const w = bgCanvas.width / (window.devicePixelRatio || 1);
+  const h = bgCanvas.height / (window.devicePixelRatio || 1);
+  bgCtx.clearRect(0,0,w,h);
+  if(isWhiteboard){
+    bgCtx.fillStyle = '#ffffff';
+    bgCtx.fillRect(0,0,w,h);
+    return;
+  }
+  if(!bgImage) {
+    // if no image and not whiteboard: draw mirrored video frame as background (optional)
+    // We'll keep it transparent so you see the live video; leave canvas blank.
+    return;
+  }
+  // fit-cover behaviour: scale & crop
+  const imgAspect = bgImage.width / bgImage.height;
+  const canvasAspect = w / h;
+  let sx=0, sy=0, sW=bgImage.width, sH=bgImage.height;
+  if(imgAspect > canvasAspect){
+    sW = bgImage.height * canvasAspect;
+    sx = (bgImage.width - sW)/2;
+  } else {
+    sH = bgImage.width / canvasAspect;
+    sy = (bgImage.height - sH)/2;
+  }
+  bgCtx.drawImage(bgImage, sx, sy, sW, sH, 0, 0, w, h);
+}
+
+/* ============================
+   Save composite (background + drawing + student name)
+   ============================ */
+function saveCompositeImage(){
+  const ratio = window.devicePixelRatio || 1;
+  const w = drawCanvas.width, h = drawCanvas.height;
+  const tmp = document.createElement('canvas');
+  tmp.width = w; tmp.height = h;
+  const tctx = tmp.getContext('2d');
+
+  // draw either bgCanvas (image / whiteboard) or snapshot of video if bgCanvas is empty
+  if(isWhiteboard || bgImage){
+    tctx.drawImage(bgCanvas, 0, 0);
+  } else {
+    // draw current video frame onto tmp (mirror consideration)
+    // drawVideo frame by drawing video element; we flip horizontally to mirror effect
+    tctx.save();
+    tctx.scale(-1,1);
+    tctx.drawImage(video, -w, 0, w, h);
+    tctx.restore();
+  }
+
+  // draw the drawing layer
+  tctx.drawImage(drawCanvas, 0, 0);
+
+  // add student name watermark bottom-left
+  const name = (studentSelect.value || '').toString();
+  tctx.save();
+  const fontSize = Math.max(18, 36 * (window.devicePixelRatio || 1));
+  tctx.font = `${fontSize}px sans-serif`;
+  tctx.fillStyle = 'rgba(255,255,255,0.95)';
+  tctx.textBaseline = 'bottom';
+  tctx.fillText(name, 20 * (window.devicePixelRatio || 1), h - 20 * (window.devicePixelRatio || 1));
+  tctx.restore();
+
+  // download
+  const link = document.createElement('a');
+  link.download = `hand-draw-${name.replace(/\s+/g,'_') || 'drawing'}.png`;
+  link.href = tmp.toDataURL('image/png');
+  link.click();
+}
+
+/* ============================
+   Utilities & landmarks mapping
+   ============================ */
+function landmarkToCanvas(l){
+  const ratio = window.devicePixelRatio || 1;
+  const w = drawCanvas.width / ratio;
+  const h = drawCanvas.height / ratio;
+  return { x: w * (1 - l.x), y: h * l.y };
+}
+function fingerUp(landmarks, tipIdx, pipIdx){
+  if(!landmarks) return false;
+  return landmarks[tipIdx].y < landmarks[pipIdx].y;
+}
+
+/* ============================
+   MediaPipe Hands setup
+   ============================ */
+const hands = new Hands({
+  locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+});
+hands.setOptions({
+  maxNumHands: 1,
+  modelComplexity: 1,
+  minDetectionConfidence: 0.7,
+  minTrackingConfidence: 0.6
+});
+hands.onResults(onResults);
+
+/* ============================
+   Gesture + drawing logic (onResults)
+   ============================ */
+function onResults(results){
+  overlayCtx.clearRect(0,0,overlayCanvas.width,overlayCanvas.height);
+
+  // draw faint overlay to improve contrast
+  overlayCtx.fillStyle = 'rgba(0,0,0,0.02)';
+  overlayCtx.fillRect(0,0,overlayCanvas.width,overlayCanvas.height);
+
+  if(!results.multiHandLandmarks || results.multiHandLandmarks.length === 0){
+    hoverTarget = null; hoverStart = 0; fistStart = 0; pinchActive=false; pinchProcessed=false; drawing=false;
+    return;
+  }
+
+  const landmarks = results.multiHandLandmarks[0];
+
+  // optional debug small landmark dots (very faint)
+  overlayCtx.save();
+  overlayCtx.lineWidth = 1;
+  overlayCtx.fillStyle = 'rgba(255,255,255,0.03)';
+  for(let i=0;i<landmarks.length;i++){
+    const p = landmarkToCanvas(landmarks[i]);
+    overlayCtx.beginPath(); overlayCtx.arc(p.x, p.y, 3, 0, Math.PI*2); overlayCtx.fill();
+  }
+  overlayCtx.restore();
+
+  // finger heuristics
+  const indexUp = fingerUp(landmarks,8,6);
+  const middleUp = fingerUp(landmarks,12,10);
+  const ringUp = fingerUp(landmarks,16,14);
+  const pinkyUp = fingerUp(landmarks,20,18);
+
+  // compute index cursor
+  const idx = landmarkToCanvas(landmarks[8]);
+
+  // draw cursor
+  overlayCtx.save();
+  overlayCtx.beginPath();
+  overlayCtx.arc(idx.x, idx.y, Math.max(6, brushSize/3), 0, Math.PI*2);
+  overlayCtx.fillStyle = eraserMode ? 'rgba(255,80,80,0.85)' : 'rgba(0,209,255,0.95)';
+  overlayCtx.fill();
+  overlayCtx.restore();
+
+  // pinch detection (index tip 8 to thumb tip 4)
+  const dx = landmarks[8].x - landmarks[4].x;
+  const dy = landmarks[8].y - landmarks[4].y;
+  const pinchDist = Math.sqrt(dx*dx + dy*dy);
+  const PINCH_THRESHOLD = 0.05;
+
+  // fist detection
+  const fingersUpCount = [indexUp, middleUp, ringUp, pinkyUp].filter(Boolean).length;
+  const isFist = fingersUpCount === 0;
+
+  const now = performance.now();
+
+  // Pinch handling: toggle eraser if held; after toggle, vertical movement adjusts brush size
+  if(pinchDist < PINCH_THRESHOLD){
+    if(!pinchActive){ pinchActive = true; pinchStartTime = now; pinchProcessed = false; pinchStartY = landmarks[8].y; }
+    else {
+      if(!pinchProcessed && (now - pinchStartTime) > 600){
+        eraserMode = !eraserMode; pinchProcessed = true; updateModeUI();
+        overlayCtx.save(); overlayCtx.globalAlpha = 0.5; overlayCtx.fillStyle = eraserMode ? 'rgba(255,80,80,0.16)' : 'rgba(0,209,255,0.08)'; overlayCtx.fillRect(0,0,overlayCanvas.width,overlayCanvas.height); overlayCtx.restore();
+      }
+      if(pinchProcessed){
+        const dyPinch = pinchStartY - landmarks[8].y;
+        const delta = Math.round(dyPinch * 400);
+        const newSize = Math.max(2, Math.min(80, brushSize + delta));
+        brushSize = newSize; brushSizeInput.value = brushSize;
+      }
+    }
+  } else {
+    pinchActive = false; pinchStartTime = 0; pinchProcessed = false; pinchStartY = 0;
+  }
+
+  // Fist: clear if held > 1s
+  if(isFist){
+    if(!fistStart) fistStart = now;
+    else if(now - fistStart > 1000){
+      strokes = []; redrawAll();
+      overlayCtx.save(); overlayCtx.fillStyle = 'rgba(255,255,255,0.06)'; overlayCtx.fillRect(0,0,overlayCanvas.width,overlayCanvas.height); overlayCtx.restore();
+      fistStart = 0;
+    }
+  } else { fistStart = 0; }
+
+  // Drawing: index up and middle down => draw
+  if(indexUp && !middleUp){
+    const {x,y} = idx;
+    if(!drawing){ beginStroke(x,y); }
+    else { pushPoint(x,y); }
+  } else {
+    if(drawing) endStroke();
+  }
+
+  // Selection hover: index + middle up -> hover over UI
+  if(indexUp && middleUp){
+    const videoRect = video.getBoundingClientRect();
+    const clientX = videoRect.left + (1 - landmarks[8].x) * videoRect.width; // mirror
+    const clientY = videoRect.top + landmarks[8].y * videoRect.height;
+
+    const interactiveEls = [undoBtn, whiteboardBtn, clearBtn, saveBtn, brushSizeInput, cameraSelect, switchCamBtn, imageLoader, clearBgBtn];
+    let newHover = null;
+    for(const el of interactiveEls){
+      const r = el.getBoundingClientRect();
+      if(clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom){ newHover = el; break; }
+    }
+
+    if(newHover && hoverTarget === newHover){
+      if(!hoverStart) hoverStart = now;
+      else if(now - hoverStart > 700){
+        newHover.click();
+        hoverStart = 0; hoverTarget = null;
+      }
+    } else if(newHover && hoverTarget !== newHover){
+      hoverTarget = newHover; hoverStart = now;
+    } else {
+      hoverTarget = null; hoverStart = 0;
+    }
+
+    if(hoverTarget){
+      const r = hoverTarget.getBoundingClientRect();
+      const vRect = video.getBoundingClientRect();
+      overlayCtx.save();
+      overlayCtx.strokeStyle = 'rgba(255,255,255,0.7)';
+      overlayCtx.lineWidth = 3;
+      const sx = (r.left - vRect.left) * (overlayCanvas.width / vRect.width);
+      const sy = (r.top - vRect.top) * (overlayCanvas.height / vRect.height);
+      const sw = r.width * (overlayCanvas.width / vRect.width);
+      const sh = r.height * (overlayCanvas.height / vRect.height);
+      overlayCtx.strokeRect(sx, sy, sw, sh);
+      overlayCtx.restore();
+    }
+  }
+
+  // small status text
+  overlayCtx.save();
+  overlayCtx.font = '13px sans-serif';
+  overlayCtx.fillStyle = 'rgba(255,255,255,0.85)';
+  overlayCtx.fillText(`Index:${indexUp?'up':'down'} Middle:${middleUp?'up':'down'} Pinch:${pinchActive?'yes':'no'} Mode:${eraserMode?'Eraser':'Brush'}` , 10, 20);
+  overlayCtx.restore();
+}
+
+/* ============================
+   update UI Mode
+   ============================ */
+function updateModeUI(){ modeIndicator.textContent = eraserMode ? 'Eraser' : 'Brush'; }
+updateModeUI();
+
+/* ============================
+   Init: enumerate cameras + start default camera + setup audio
+   ============================ */
+async function init(){
+  try{
+    if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
+      statusEl.textContent = 'getUserMedia not supported by this browser.';
+      return;
+    }
+    await listCameras();
+    // start first camera
+    const preferBack = cameraList.find(c => /back|rear|environment/gi.test(c.label));
+    const initialDevice = preferBack ? preferBack.deviceId : (cameraList[0] && cameraList[0].deviceId);
+    await startCamera({ deviceId: initialDevice });
+    statusEl.textContent = 'Ready — show your hand.';
+
+    // music panel toggle initial state
+    const mp = document.getElementById('musicPanel');
+    mp.style.display = musicToggle.checked ? 'flex' : 'none';
+    musicToggle.addEventListener('change', ()=>{ mp.style.display = musicToggle.checked ? 'flex' : 'none'});
+
+    // music file load
+    musicFile.addEventListener('change', (e)=>{
+      const f = e.target.files[0];
+      if(!f) return;
+      audio.src = URL.createObjectURL(f);
+      audio.play();
+    });
+    musicPlay.addEventListener('click', ()=> audio.play());
+    musicPause.addEventListener('click', ()=> audio.pause());
+    musicVol.addEventListener('input', (e)=> audio.volume = Number(e.target.value));
+
+  }catch(err){
+    console.error('init err', err);
+    statusEl.textContent = 'Error initializing camera.';
+  }
+}
+init();
+
+/* ============================
+   Ensure canvas resizes on window changes
+   ============================ */
+window.addEventListener('resize', ()=>{ if(video.videoWidth) resizeCanvasesToVideo(); });
+
+/* ============================
+   Small UX: allow clicking mirror to toggle its size
+   ============================ */
+let mirrorExpanded = false;
+mirrorDiv.addEventListener('click', ()=> {
+  mirrorExpanded = !mirrorExpanded;
+  if(mirrorExpanded){
+    mirrorDiv.style.width = '260px';
+    mirrorDiv.style.height = '180px';
+  } else {
+    mirrorDiv.style.width = '160px';
+    mirrorDiv.style.height = Math.round(160 * (video.videoHeight / (video.videoWidth || 1))) + 'px';
+  }
+});
+</script>
+</body>
+</html>
